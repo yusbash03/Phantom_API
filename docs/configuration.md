@@ -56,7 +56,9 @@ Options are validated at startup: an out-of-range value stops the API with a mes
 | `Ai:Provider` | `Gemini` | `Gemini`, or `RecordedFixture` (a labelled replay of one real response) in Development, Testing, Demo, or an explicit judging deployment. |
 | `Ai:ApiKey` | — | Secret. Without it: a labelled **simulated** AI in Development; elsewhere analyses fail honestly with "not configured" and can be retried. |
 | `Ai:Model` | `gemini-3.8-flash` | |
-| `Ai:TimeoutSeconds` | 60 (1–120) | Per attempt. |
+| `Ai:FallbackModels` | `gemini-3.6-flash,gemini-3.5-flash` | Tried in order when the model is overloaded (429/5xx after retries), unknown (404) or doesn't answer in time. Empty disables. The analysis records the model that answered. |
+| `Ai:TimeoutSeconds` | 40 (1–120) | Per attempt; a model that hasn't answered by then hands over to the next fallback. |
+| `Ai:TotalTimeoutSeconds` | 120 (≥ `TimeoutSeconds`, ≤ 600) | For one analysis or transcription across all models. Twice this must be less than `Ai:StuckAfterMinutes`. |
 | `Ai:MaxRetries` | 2 (0–5) | Retries on 429 and 5xx, with jitter. |
 | `Ai:Temperature`, `Ai:MaxOutputTokens` | 0.2, 8192 | |
 | `Ai:TranscriptionEnabled` | true | Voice notes are transcribed through Gemini audio input (only with the Gemini provider and a key). |

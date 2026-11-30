@@ -73,9 +73,23 @@ public sealed class TranscriptionTests
         Assert.Throws<InvalidOperationException>(() => photo.SetTranscript("x", "Gemini", DateTimeOffset.UnixEpoch));
     }
 
-    private static GeminiTranscriptionService Service(StubHandler handler) =>
+    [Fact]
+    public async Task An_overloaded_model_falls_back_and_the_transcript_names_the_model_used()
+    {
+        var handler = new StubHandler(r => r.RequestUri!.ToString().Contains("/gemini-test:", StringComparison.Ordinal)
+            ? new HttpResponseMessage(HttpStatusCode.ServiceUnavailable)
+            : Ok("""{"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"Fire at the market."}]}}]}"""));
+
+        var outcome = await Service(handler, fallbackModels: "gemini-backup").TranscribeAsync("audio/webm", [1], Ct);
+
+        Assert.True(outcome.IsSuccess);
+        Assert.Equal("Gemini (gemini-backup)", outcome.Provider);
+        Assert.Equal(2, handler.Requests.Count);
+    }
+
+    private static GeminiTranscriptionService Service(StubHandler handler, string fallbackModels = "") =>
         new(new HttpClient(handler) { BaseAddress = new Uri("https://gemini.test/v1beta/") },
-            Options.Create(new AiOptions { ApiKey = "test-key", Model = "gemini-test", TimeoutSeconds = 30 }),
+            Options.Create(new AiOptions { ApiKey = "test-key", Model = "gemini-test", TimeoutSeconds = 30, FallbackModels = fallbackModels }),
             NullLogger<GeminiTranscriptionService>.Instance);
 
     private static HttpResponseMessage Ok(string body) => new(HttpStatusCode.OK) { Content = new StringContent(body, Encoding.UTF8, "application/json") };

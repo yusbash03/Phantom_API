@@ -1,3 +1,5 @@
+using System.Diagnostics;
+using System.Net;
 using System.Net.Http.Json;
 using System.Text;
 using System.Text.Json.Nodes;
@@ -8,8 +10,9 @@ using PHANTOM.Application.Intelligence;
 namespace PHANTOM.Infrastructure.Intelligence;
 
 /// <summary>
-/// Speech-to-text through Gemini audio input (design decision D2: no third vendor). One attempt with the AI
-/// timeout; a failure leaves the recording untranscribed and is retried with the next analysis attempt.
+/// Speech-to-text through Gemini audio input (design decision D2: no third vendor). One attempt per model (the
+/// primary, then each fallback while it is overloaded or slow), within the AI time budget. A failure leaves the
+/// recording untranscribed; it is retried with the next analysis attempt.
 /// </summary>
 internal sealed partial class GeminiTranscriptionService(HttpClient http, IOptions<AiOptions> options, ILogger<GeminiTranscriptionService> logger) : ITranscriptionService
 {
@@ -47,24 +50,54 @@ internal sealed partial class GeminiTranscriptionService(HttpClient http, IOptio
             },
         };
 
+        var started = Stopwatch.GetTimestamp();
+        var budget = TimeSpan.FromSeconds(_options.TotalTimeoutSeconds);
+        TranscriptionOutcome? last = null;
+        foreach (var model in _options.ModelChain())
+        {
+            var remaining = budget - Stopwatch.GetElapsedTime(started);
+            if (remaining <= TimeSpan.Zero)
+            {
+                break;
+            }
+
+            var perAttempt = TimeSpan.FromSeconds(_options.TimeoutSeconds);
+            var (outcome, tryNextModel) = await TryModelAsync(model, body, remaining < perAttempt ? remaining : perAttempt, cancellationToken);
+            if (!tryNextModel)
+            {
+                return outcome;
+            }
+
+            last = outcome;
+        }
+
+        return last ?? TranscriptionOutcome.Failure(ProviderName, "The transcription provider did not respond in time.");
+    }
+
+    /// <summary>One attempt on one model. <c>TryNextModel</c>: it timed out, is unknown (404) or is overloaded (429/5xx).</summary>
+    private async Task<(TranscriptionOutcome Outcome, bool TryNextModel)> TryModelAsync(string model, JsonObject body, TimeSpan limit, CancellationToken cancellationToken)
+    {
+        var provider = $"{AiOptions.GeminiProvider} ({model})";
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        timeout.CancelAfter(TimeSpan.FromSeconds(_options.TimeoutSeconds));
+        timeout.CancelAfter(limit);
         try
         {
-            using var message = new HttpRequestMessage(HttpMethod.Post, $"models/{Uri.EscapeDataString(_options.Model)}:generateContent") { Content = JsonContent.Create(body) };
+            using var message = new HttpRequestMessage(HttpMethod.Post, $"models/{Uri.EscapeDataString(model)}:generateContent") { Content = JsonContent.Create(body) };
             message.Headers.Add("x-goog-api-key", _options.ApiKey);
             using var response = await http.SendAsync(message, timeout.Token);
             if (!response.IsSuccessStatusCode)
             {
-                LogStatus(logger, (int)response.StatusCode);
-                return TranscriptionOutcome.Failure(ProviderName, $"The transcription provider returned an error (HTTP {(int)response.StatusCode}).");
+                var status = (int)response.StatusCode;
+                LogStatus(logger, status);
+                var tryNext = status >= 500 || response.StatusCode is HttpStatusCode.TooManyRequests or HttpStatusCode.NotFound;
+                return (TranscriptionOutcome.Failure(provider, $"The transcription provider returned an error (HTTP {status})."), tryNext);
             }
 
             var envelope = await response.Content.ReadFromJsonAsync<JsonNode>(timeout.Token);
             var candidate = envelope?["candidates"]?[0];
             if (candidate?["finishReason"]?.GetValue<string>() is { } reason and not "STOP")
             {
-                return TranscriptionOutcome.Failure(ProviderName, "The transcription was incomplete.");
+                return (TranscriptionOutcome.Failure(provider, "The transcription was incomplete."), false);
             }
 
             var text = new StringBuilder();
@@ -78,21 +111,22 @@ internal sealed partial class GeminiTranscriptionService(HttpClient http, IOptio
 
             var transcript = text.ToString().Trim();
             return transcript.Length == 0
-                ? TranscriptionOutcome.Failure(ProviderName, "The transcription provider returned nothing.")
-                : TranscriptionOutcome.Success(ProviderName, transcript);
+                ? (TranscriptionOutcome.Failure(provider, "The transcription provider returned nothing."), false)
+                : (TranscriptionOutcome.Success(provider, transcript), false);
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
-            return TranscriptionOutcome.Failure(ProviderName, $"The transcription provider did not respond within {_options.TimeoutSeconds} seconds.");
+            var seconds = (int)Math.Ceiling(limit.TotalSeconds);
+            return (TranscriptionOutcome.Failure(provider, $"The transcription provider did not respond within {seconds} seconds."), true);
         }
         catch (HttpRequestException ex)
         {
             LogUnreachable(logger, ex.HttpRequestError);
-            return TranscriptionOutcome.Failure(ProviderName, "The transcription provider could not be reached.");
+            return (TranscriptionOutcome.Failure(provider, "The transcription provider could not be reached."), false);
         }
         catch (System.Text.Json.JsonException)
         {
-            return TranscriptionOutcome.Failure(ProviderName, "The transcription provider's response could not be read.");
+            return (TranscriptionOutcome.Failure(provider, "The transcription provider's response could not be read."), false);
         }
     }
 

@@ -115,6 +115,11 @@ public static class DependencyInjection
             .Validate(o => o.MaxRetries is >= 0 and <= 5, "Ai:MaxRetries must be 0-5.")
             .Validate(o => o.PollIntervalSeconds is >= 1 and <= 300, "Ai:PollIntervalSeconds must be 1-300.")
             .Validate(o => o.StuckAfterMinutes is >= 1 and <= 60, "Ai:StuckAfterMinutes must be 1-60.")
+            .Validate(o => o.TotalTimeoutSeconds >= o.TimeoutSeconds && o.TotalTimeoutSeconds <= 600,
+                "Ai:TotalTimeoutSeconds must be at least Ai:TimeoutSeconds and at most 600.")
+            // Transcription and analysis run in one claim; both must finish before the claim counts as stuck.
+            .Validate(o => 2 * o.TotalTimeoutSeconds < o.StuckAfterMinutes * 60,
+                "Ai:StuckAfterMinutes must be longer than twice Ai:TotalTimeoutSeconds.")
             .ValidateOnStart();
 
         var ai = configuration.GetSection(AiOptions.SectionName).Get<AiOptions>() ?? new AiOptions();

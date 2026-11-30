@@ -26,13 +26,57 @@ internal sealed class GeminiIntelligenceService(
     public async Task<IntelligenceOutcome> AnalyzeAsync(IntelligenceRequest request, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(request);
-        var model = _options.Model;
         var body = BuildBody(request);
+        var started = time.GetTimestamp();
+        var budget = TimeSpan.FromSeconds(_options.TotalTimeoutSeconds);
+        var models = _options.ModelChain();
+        var tried = new List<string>();
+        IntelligenceOutcome? last = null;
 
+        foreach (var model in models)
+        {
+            if (budget - time.GetElapsedTime(started) <= TimeSpan.Zero)
+            {
+                break;
+            }
+
+            tried.Add(model);
+            var (outcome, tryNextModel) = await TryModelAsync(model, body, request, started, budget, cancellationToken);
+            if (!tryNextModel)
+            {
+                return outcome;
+            }
+
+            last = outcome;
+            logger.LogWarning("Gemini model {Model} unavailable ({FailureCode})", model, outcome.FailureCode);
+        }
+
+        // Every model was overloaded, unknown or too slow: report the last failure and which models were tried.
+        last ??= Failure(models[0], AnalysisFailureCode.Timeout, "The AI provider did not respond in time.");
+        return tried.Count > 1
+            ? Failure(last.Model, last.FailureCode!.Value, $"{last.FailureMessage} Models tried: {string.Join(", ", tried)}.")
+            : last;
+    }
+
+    /// <summary>
+    /// One model, with retries for transient errors. <c>tryNextModel</c> is true when another model may succeed:
+    /// it timed out, is unknown (404) or stayed overloaded (429/5xx). Other failures would repeat on any model.
+    /// </summary>
+    private async Task<(IntelligenceOutcome Outcome, bool TryNextModel)> TryModelAsync(
+        string model, JsonObject body, IntelligenceRequest request, long started, TimeSpan budget, CancellationToken cancellationToken)
+    {
         for (var attempt = 0; ; attempt++)
         {
+            var remaining = budget - time.GetElapsedTime(started);
+            var perAttempt = TimeSpan.FromSeconds(_options.TimeoutSeconds);
+            var limit = remaining < perAttempt ? remaining : perAttempt;
+            if (limit <= TimeSpan.Zero)
+            {
+                return (Failure(model, AnalysisFailureCode.Timeout, "The AI provider did not respond in time."), true);
+            }
+
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            timeout.CancelAfter(TimeSpan.FromSeconds(_options.TimeoutSeconds));
+            timeout.CancelAfter(limit);
             HttpResponseMessage response;
             try
             {
@@ -45,8 +89,9 @@ internal sealed class GeminiIntelligenceService(
             }
             catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
             {
-                logger.LogWarning("Gemini call timed out after {TimeoutSeconds}s (attempt {Attempt})", _options.TimeoutSeconds, attempt + 1);
-                return Failure(model, AnalysisFailureCode.Timeout, $"The AI provider did not respond within {_options.TimeoutSeconds} seconds.");
+                var seconds = (int)Math.Ceiling(limit.TotalSeconds);
+                logger.LogWarning("Gemini model {Model} timed out after {TimeoutSeconds}s (attempt {Attempt})", model, seconds, attempt + 1);
+                return (Failure(model, AnalysisFailureCode.Timeout, $"The AI provider did not respond within {seconds} seconds."), true);
             }
             catch (HttpRequestException ex)
             {
@@ -57,7 +102,7 @@ internal sealed class GeminiIntelligenceService(
                     continue;
                 }
 
-                return Failure(model, AnalysisFailureCode.ProviderError, "The AI provider could not be reached.");
+                return (Failure(model, AnalysisFailureCode.ProviderError, "The AI provider could not be reached."), false);
             }
 
             using (response)
@@ -66,23 +111,24 @@ internal sealed class GeminiIntelligenceService(
                 var transient = response.StatusCode == HttpStatusCode.TooManyRequests || status >= 500;
                 if (transient && attempt < _options.MaxRetries)
                 {
-                    logger.LogWarning("Gemini returned {StatusCode}; retrying (attempt {Attempt})", status, attempt + 1);
+                    logger.LogWarning("Gemini model {Model} returned {StatusCode}; retrying (attempt {Attempt})", model, status, attempt + 1);
                     await DelayAsync(attempt, response.Headers.RetryAfter?.Delta, cancellationToken);
                     continue;
                 }
 
                 if (response.StatusCode == HttpStatusCode.TooManyRequests)
                 {
-                    return Failure(model, AnalysisFailureCode.RateLimited, "The AI provider's rate limit was reached. Try again later.");
+                    return (Failure(model, AnalysisFailureCode.RateLimited, "The AI provider's rate limit was reached. Try again later."), true);
                 }
 
                 if (!response.IsSuccessStatusCode)
                 {
-                    logger.LogWarning("Gemini returned {StatusCode}", status);
-                    return Failure(model, AnalysisFailureCode.ProviderError, $"The AI provider returned an error (HTTP {status}).");
+                    logger.LogWarning("Gemini model {Model} returned {StatusCode}", model, status);
+                    var failure = Failure(model, AnalysisFailureCode.ProviderError, $"The AI provider returned an error (HTTP {status}).");
+                    return (failure, status >= 500 || response.StatusCode == HttpStatusCode.NotFound);
                 }
 
-                return await ReadEnvelopeAsync(response, model, request.Images.Count, !string.IsNullOrWhiteSpace(request.AudioTranscript), cancellationToken);
+                return (await ReadEnvelopeAsync(response, model, request.Images.Count, !string.IsNullOrWhiteSpace(request.AudioTranscript), cancellationToken), false);
             }
         }
     }
